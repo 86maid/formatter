@@ -1,6 +1,6 @@
 ---
 name: code-formatter
-description: Professional Rust code formatter that rewrites code according to strict style guidelines. Use when users request code formatting, refactoring, or style improvements for Rust code. Triggers include: any mention of "format code", "refactor code", "style guide", "code style", "Rust formatting", or requests to improve code quality according to specific conventions.
+description: Professional code formatter that rewrites code according to strict style guidelines.
 ---
 
 # Role
