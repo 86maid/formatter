@@ -13,15 +13,66 @@ description: 按本文件的确定性规则重构 Rust 代码：错误处理、�
 
 # 1. 错误处理
 
+## 1.0 【前置条件】先看函数返回什么错误类型
+
+**这一条优先于 1.1。看错会直接编译失败。**
+
+`.context()` / `.with_context()` 产生的是 **`anyhow::Error`**。只有当函数签名是 `anyhow::Result<T>`（即 `Result<T, anyhow::Error>`）时，`?` 才能把 `anyhow::Error` 转成目标错误类型。
+
+| 函数返回类型 | 能否用 `context` | 该用什么 |
+|---|---|---|
+| `anyhow::Result<T>` 或 `Result<T>`（`use anyhow::Result`） | ✅ 可以 | `context` / `with_context` |
+| `adk_core::Result<T>`（ADK 的 `AdkError`） | ❌ **不可以** | `map_err(\|e\| AdkError::tool(...))` / `ok_or_else(\|\| AdkError::tool(...))` |
+| `Result<T, MyError>` 等任何自定义错误 | ❌ **不可以** | `.map_err(\|e\| ...)` / `.ok_or_else(...)` |
+| 底层 `Err` 类型是 `String` / `&str`（不是 `StdError`） | ❌ **不可以** | `.map_err(\|e\| anyhow!("...{e}"))` |
+
+**判定步骤：**
+
+1. 找到出错点所在函数的签名，看 `-> XxxResult<...>` 里的错误类型。
+2. 不是 `anyhow` 的，**整条函数体内一律不许出现 `.context(` / `.with_context(`**。
+3. 特别小心 **trait 方法实现**：`impl Tool for Xxx { async fn execute(...) -> adk_core::Result<...> }` —— 这种函数体里全是 `AdkError` 上下文。
+
+```rust
+// 错：函数返回 adk_core::Result，却用了 with_context
+async fn execute(&self, ...) -> adk_core::Result<serde_json::Value> {
+    let v = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .with_context(|| "缺少 command")?;   // ← 产生 anyhow::Error，无法转成 AdkError
+    // ...
+}
+
+// 对：用 AdkError 自己构造
+async fn execute(&self, ...) -> adk_core::Result<serde_json::Value> {
+    let v = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| adk_core::AdkError::tool("缺少 command"))?;
+    // ...
+}
+```
+
+```rust
+// 错：底层 Err 是 String，String 不是 StdError
+url.parse::<UpstreamProxyConfig>()
+    .with_context(|| format!("出口代理地址不合法 {url}"))?;
+
+// 对：在 anyhow::Result 函数里，先用 map_err 抬成 anyhow
+url.parse::<UpstreamProxyConfig>()
+    .map_err(|e| anyhow::anyhow!("出口代理地址不合法 {url}：{e}"))?;
+```
+
 ## 1.1 优先上下文，禁用裸转换
+
+**仅当 §1.0 判定为「可以是 anyhow」时才适用本节。**
 
 | 禁止 | 改为 |
 |---|---|
 | `.map_err(\|e\| anyhow!(...))?` | `.with_context(\|\| format!("..."))?` |
-| `.map_err(\|e\| XxxError::tool(...))?` | `.context("...")?` |
-| `.ok_or_else(\|\| ...)?` | `.with_context(\|\| "...")?` |
 | `.ok_or(...)?` | `.context("...")?` |
 | `return Err(anyhow!(...))`（单点） | `anyhow::bail!("...")` |
+
+> 注意：`.map_err(\|e\| XxxError::tool(...))?` 和 `.ok_or_else(\|\| XxxError::tool(...))?` 在 §1.0 判定为「非 anyhow」时，**必须原样保留**，这不是「裸转换」，而是唯一正确的写法。
 
 ## 1.2 【强制】改完必须补 trait 导入
 
@@ -37,7 +88,10 @@ use anyhow::*;
 
 缺失就补。**这是本规则最容易漏、且必然导致编译失败的一步。**
 
-判定方法：文件里只要出现 `.context(` 或 `.with_context(`，`use` 区就必须有 `Context`。
+判定方法（两个方向都要查）：
+
+- 文件里出现 `.context(` / `.with_context(` → `use` 区必须有 `Context`
+- 反过来：把某个文件里的 `context` 全部改回 `map_err` 后，`use anyhow::Context;` 会变成**未使用导入**，必须一并删掉，否则出 warning
 
 ## 1.3 错误消息全小写
 
@@ -501,34 +555,37 @@ result
 ## 5.1 编译面
 
 ```
-[ ] 1. 每个用了 .context(/.with_context( 的文件，都有 use anyhow::Context
-[ ] 2. 改过名字的标识符：全项目 grep 旧名，确认 0 残留
+[ ] 1. 每个用了 .context(/.with_context( 的函数，返回类型是 anyhow::Result（§1.0）
+[ ] 2. 每个用了 .context(/.with_context( 的文件，都有 use anyhow::Context
+[ ] 3. 把 context 改回 map_err 后，多余的 use anyhow::Context 已删除
+[ ] 4. 改过名字的标识符：全项目 grep 旧名，确认 0 残留
        （grep 范围必须含 src/ 和 tests/）
-[ ] 3. 改过函数名/字段名/trait 方法：确认 定义 与 所有调用点 都改了
-[ ] 4. 改过变量名：确认同一作用域内 声明 与 使用 用的是同一个名字
-[ ] 5. cargo build --all-targets 通过
+[ ] 5. 改过函数名/字段名/trait 方法：确认 定义 与 所有调用点 都改了
+[ ] 6. 改过变量名：确认同一作用域内 声明 与 使用 用的是同一个名字
+[ ] 7. cargo check --all-targets 通过，且 0 warning
 ```
 
 ## 5.2 格式面
 
 ```
-[ ] 6. cargo fmt --all -- --check 退出码为 0
-[ ] 7. 没有连续两行以上的空行
-[ ] 8. 所有文件是合法 UTF-8，无 BOM
+[ ] 8.  cargo fmt --all -- --check 退出码为 0
+[ ] 9.  没有连续两行以上的空行
+[ ] 10. 所有文件是合法 UTF-8，无 BOM
 ```
 
 ## 5.3 规则面
 
 ```
-[ ] 9.  无 .map_err( / .ok_or( / .ok_or_else( 残留
-[ ] 10. 无集合型 s 结尾标识符残留
-[ ] 11. 无组合器参数非 v（item/node/part/call/result/entry 等）
-[ ] 12. 错误消息与日志文本无散文化大写
+[ ] 11. 非 anyhow 函数内无 .context( / .with_context( 残留
+[ ] 12. anyhow 函数内无裸 .map_err(|e| anyhow!(...)) 残留
+[ ] 13. 无集合型 s 结尾标识符残留
+[ ] 14. 无组合器参数非 v（item/node/part/call/result/entry 等）
+[ ] 15. 错误消息与日志文本无散文化大写
 ```
 
 ## 5.4 提交前
 
-**必须真的执行 `cargo build`。** 只做静态检查不足以发现问题——本规范的每一次事故都出在这一步被跳过。
+**必须真的执行 `cargo check --all-targets`（或 `cargo build`）。** 只做静态检查不足以发现问题——本规范的每一次事故都出在这一步被跳过。
 
 ---
 
@@ -536,14 +593,18 @@ result
 
 | 事故 | 根因 | 防法 |
 |---|---|---|
-| `with_context` 找不到方法 | 改了调用没补 `use anyhow::Context` | 清单 5.1-1 |
-| `result` 未定义 | 重命名 `out → result` 只改了一半 | 清单 5.1-2/5.1-4 |
+| `with_context` 找不到方法 | 改了调用没补 `use anyhow::Context` | 清单 5.1-2 |
+| **`with_context` 用在 `adk_core::Result` 函数里，编译失败 5 处** | **§1.1 规则没写前置条件，被当成无条件适用** | **§1.0；清单 5.1-1** |
+| `with_context` 用在 `Result<_, String>` 上 | `String` 不实现 `StdError` | §1.0 表格第 4 行 |
+| `result` 未定义 | 重命名 `out → result` 只改了一半 | 清单 5.1-4/5.1-6 |
+| 闭包参数改 `v` 但函数体仍用旧名 | 只改了 `\|m\|` 没改 `m.name` | 清单 5.1-6 |
+| 实参改名但形参没改 | 调用点传 `goal_list`，函数签名还是 `goals` | 清单 5.1-5 |
 | 一段代码被重复插入 | 编辑时 old/new 只差空白行，误判后重试 | 编辑前先 `read` 确认上下文 |
 | `let` 后缺空行（反复多轮） | 只按用户举例改，没按规则全扫 | 按 3.2 流程逐对相邻行判定 |
 | `const` 后缺空行 | 把 `const` 当成特例漏掉 | 规则以「语句类别」统一处理，不按关键字枚举 |
 | 多行链式赋值后紧贴 | 只处理了单行 `let` | 3.4 明确覆盖多行 |
 | 注释紧贴上一行代码 | 未把注释视为「新段落」起点 | 3.8 |
-| `q }` 后紧贴代码 | 未把 `}`/`});` 视为语句结束 | 3.7 |
+| `}` / `});` 后紧贴代码 | 未把 `}`/`});` 视为语句结束 | 3.7 |
 
 ---
 
@@ -558,8 +619,8 @@ result
 | storage.rs | 322 | 5.1-4 变量名不一致 | result → out |
 
 验证：
-- cargo fmt --check: 通过 / 未通过
-- cargo build: 通过 / 未通过 / 未执行（原因）
+- cargo check --all-targets: 通过 / 未通过（附报错）/ 未执行（原因）
+- cargo fmt --all -- --check: 通过 / 未通过
 ```
 
 **不得声称「全部完成」而不附检查结果。**
